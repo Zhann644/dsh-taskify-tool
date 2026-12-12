@@ -122,6 +122,11 @@ export function normalizeUrl(value) {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new TaskifyConfigError(`unsupported Taskify server URL protocol: ${url.protocol}`);
   }
+  if (url.username || url.password) {
+    throw new TaskifyConfigError(
+      'Taskify server URLs must not embed credentials; use TASKIFY_TOKEN or the CLI config',
+    );
+  }
   return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
 }
 

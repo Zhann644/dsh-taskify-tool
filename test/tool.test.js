@@ -355,6 +355,10 @@ test('resolveConnection reads profile, env, local token, and plugin overrides', 
       () => resolveConnection({ configFile: join(dir, 'missing.json') }, {}),
       /config not found/,
     );
+    assert.throws(
+      () => resolveConnection({ server: 'http://user:pass@127.0.0.1:7420' }, {}),
+      /must not embed credentials/,
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
