@@ -370,6 +370,9 @@ Polling guidance:
 - **Ack is destructive.** It deletes the task record and logs.
 - **Admin scope.** The token is the Taskify admin token; anyone who can call the
   tool can start, signal, or acknowledge any task. Protect the daemon and token.
+- **Tool calls may be persisted.** Do not put secrets in `command`, `env`,
+  `data`, or task names; tool arguments and results enter the DSH session log.
+  The admin token itself is never accepted as a tool argument.
 - **Taskify API compatibility.** The client targets the documented Taskify
   `0.1.0` HTTP API. A future incompatible API change may require an update.
 - **No automatic daemon startup.** Start `taskify serve` yourself.
