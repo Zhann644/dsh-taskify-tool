@@ -1,0 +1,36 @@
+{
+  "name": "dsh-taskify-tool",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH Host plugin exposing a single taskify tool for running and managing Taskify background tasks.",
+  "license": "MIT",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "src/*.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/",
+    "check": "node --check index.js && node --check src/*.js && node --check test/*.js"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}

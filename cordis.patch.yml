@@ -1,0 +1,10 @@
+# Installed when this package appears in a profile's dsh.profile.bundles list.
+#
+# Prefer environment variables or the Taskify CLI config for the token. If you
+# must configure the plugin row directly, supported fields are:
+#   server, token, configFile, requestTimeoutMs, defaultWaitTimeoutMs,
+#   waitPollMs, maxLogChars, defaultLogTailBytes
+- insert:
+    - id: dsh-taskify-tool
+      name: dsh-taskify-tool
+      config: {}

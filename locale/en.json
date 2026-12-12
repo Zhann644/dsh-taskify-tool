@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Taskify agent tool",
+    "description": "Run and manage Taskify background tasks from an agent: run, list, status, logs, wait, ack, stop/kill, units, and progress updates."
+  }
+}
