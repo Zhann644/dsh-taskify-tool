@@ -1,16 +1,30 @@
 import { after, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apply } from '../index.js';
 import { resolveConnection } from '../src/config.js';
+import {
+  clearLogOffset,
+  getLogOffset,
+  logOffsetKey,
+  logOffsetsFile,
+  setLogOffset,
+} from '../src/log-offsets.js';
 import { startMockDaemon, TEST_TOKEN } from './mock-server.js';
 
 const mock = await startMockDaemon();
+const configDir = await mkdtemp(join(tmpdir(), 'taskify-tool-test-'));
+const configFile = join(configDir, 'config.json');
+await writeFile(
+  configFile,
+  JSON.stringify({ defaultServer: 'local', servers: { local: { url: 'http://127.0.0.1:1' } } }),
+);
 const toolConfig = {
   server: mock.url,
   token: TEST_TOKEN,
+  configFile,
   waitPollMs: 20,
   defaultWaitTimeoutMs: 1000,
 };
@@ -18,12 +32,14 @@ const tool = makeTool(toolConfig);
 
 after(async () => {
   await mock.close();
+  await rm(configDir, { recursive: true, force: true });
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   mock.tasks.clear();
   mock.logs.clear();
   mock.requests.length = 0;
+  await rm(logOffsetsFile(configFile), { force: true });
 });
 
 function makeTool(config) {
@@ -61,6 +77,7 @@ test('info returns daemon metadata without the token', async () => {
   assert.equal(result.server, mock.url);
   assert.equal(result.info.version, '0.1.0-test');
   assert.equal(result.token_source, 'plugin-config');
+  assert.equal(result.log_offsets_file, logOffsetsFile(configFile));
   assert.equal(JSON.stringify(result).includes(TEST_TOKEN), false);
 
   const rendered = tool.output.render({}, result)[0];
@@ -185,6 +202,161 @@ test('logs strips ANSI, reports offsets, and bounds characters', async () => {
   assert.equal(fromOffset.bytes, 6);
   assert.equal(fromOffset.next_offset, 10);
   assert.equal(fromOffset.has_older, true);
+});
+
+test('logs new records a baseline, then returns only new bytes', async () => {
+  const created = await call(tool, { action: 'run', argv: ['echo', 'new'] });
+  const id = created.task.id;
+  mock.setLog(id, 'old\n');
+
+  const baseline = await call(tool, { action: 'logs', task_id: id, new: true });
+  assert.equal(baseline.new, true);
+  assert.equal(baseline.baseline, true);
+  assert.equal(baseline.data, '');
+  assert.equal(baseline.bytes, 0);
+  assert.equal(baseline.offset, 4);
+  assert.equal(baseline.next_offset, 4);
+  assert.equal(baseline.size, 4);
+  assert.equal(Object.hasOwn(baseline, 'text'), false);
+
+  const offsets = JSON.parse(await readFile(logOffsetsFile(configFile), 'utf8'));
+  assert.equal(offsets.offsets[logOffsetKey(mock.url, id)], 4);
+
+  mock.setLog(id, 'old\nnew\n');
+  const increment = await call(tool, { action: 'logs', task_id: id, new: true });
+  assert.equal(increment.new, true);
+  assert.equal(increment.baseline, false);
+  assert.equal(increment.data, 'new\n');
+  assert.equal(increment.bytes, 4);
+  assert.equal(increment.offset, 8);
+  assert.equal(increment.next_offset, 8);
+  assert.equal(increment.size, 8);
+  assert.equal(increment.has_older, true);
+  assert.equal(increment.has_newer, false);
+
+  const empty = await call(tool, { action: 'logs', task_id: id, new: true });
+  assert.equal(empty.new, true);
+  assert.equal(empty.baseline, false);
+  assert.equal(empty.data, '');
+  assert.equal(empty.bytes, 0);
+  assert.equal(empty.next_offset, 8);
+});
+
+test('logs new ignores tail on the baseline and applies strip_ansi', async () => {
+  const created = await call(tool, { action: 'run', argv: ['echo', 'new'] });
+  const id = created.task.id;
+  const old = '\u001b[31mold\u001b[0m\n';
+  mock.setLog(id, old);
+
+  const baseline = await call(tool, { action: 'logs', task_id: id, new: true, tail: 1 });
+  assert.equal(baseline.data, '');
+  assert.equal(baseline.next_offset, Buffer.byteLength(old, 'utf8'));
+
+  mock.setLog(id, `${old}\u001b[32mnew\u001b[0m\n`);
+  const increment = await call(tool, { action: 'logs', task_id: id, new: true, tail: 1 });
+  assert.equal(increment.data, 'new\n');
+  assert.equal(increment.truncated, false);
+});
+
+test('logs new advances the offset past a max_chars-truncated chunk', async () => {
+  const created = await call(tool, { action: 'run', argv: ['echo', 'new'] });
+  const id = created.task.id;
+  mock.setLog(id, '');
+
+  const baseline = await call(tool, { action: 'logs', task_id: id, new: true });
+  assert.equal(baseline.baseline, true);
+  assert.equal(baseline.next_offset, 0);
+
+  mock.setLog(id, 'x'.repeat(500));
+  const increment = await call(tool, {
+    action: 'logs',
+    task_id: id,
+    new: true,
+    max_chars: 200,
+  });
+  assert.equal(increment.data.length, 200);
+  assert.equal(increment.truncated, true);
+  assert.equal(increment.omitted_chars, 300);
+  assert.equal(increment.next_offset, 500);
+
+  const empty = await call(tool, { action: 'logs', task_id: id, new: true });
+  assert.equal(empty.data, '');
+  assert.equal(empty.next_offset, 500);
+});
+
+test('logs new and offset are mutually exclusive', async () => {
+  await assert.rejects(
+    call(tool, { action: 'logs', task_id: '1', new: true, offset: 0 }),
+    /new and offset cannot be used together/,
+  );
+  assert.equal(mock.requests.length, 0);
+});
+
+test('ack clears the incremental log offset', async () => {
+  const created = await call(tool, { action: 'run', argv: ['echo', 'ack'] });
+  const id = created.task.id;
+  mock.setLog(id, 'before\n');
+  await call(tool, { action: 'logs', task_id: id, new: true });
+  assert.equal(getLogOffset(configFile, mock.url, id), 7);
+
+  mock.finishTask(id, { status: 'exited', exitCode: 0 });
+  await call(tool, { action: 'ack', task_id: id });
+  assert.equal(getLogOffset(configFile, mock.url, id), undefined);
+
+  const offsets = JSON.parse(await readFile(logOffsetsFile(configFile), 'utf8'));
+  assert.equal(offsets.offsets[logOffsetKey(mock.url, id)], undefined);
+});
+
+test('the offset file matches the CLI key format, permissions, and isolation', async () => {
+  const url = 'http://127.0.0.1:7420';
+  setLogOffset(configFile, `${url}/`, '42', 123);
+  setLogOffset(configFile, 'http://other:7420', '42', 7);
+  setLogOffset(configFile, url, '43', 9);
+
+  assert.equal(getLogOffset(configFile, url, '42'), 123);
+  assert.equal(getLogOffset(configFile, 'http://other:7420', '42'), 7);
+  assert.equal(getLogOffset(configFile, url, '43'), 9);
+
+  const file = logOffsetsFile(configFile);
+  const data = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(data.version, 1);
+  assert.equal(data.offsets[`${encodeURIComponent(url)}#42`], 123);
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+
+  clearLogOffset(configFile, url, '42');
+  assert.equal(getLogOffset(configFile, url, '42'), undefined);
+  assert.equal(getLogOffset(configFile, 'http://other:7420', '42'), 7);
+  assert.equal(getLogOffset(configFile, url, '43'), 9);
+});
+
+test('corrupt or invalid offset files are ignored like the CLI', async () => {
+  const file = logOffsetsFile(configFile);
+  await writeFile(file, 'not json');
+  assert.equal(getLogOffset(configFile, 'http://127.0.0.1:7420', '42'), undefined);
+
+  const key = logOffsetKey('http://127.0.0.1:7420', '42');
+  const okKey = logOffsetKey('http://127.0.0.1:7420', 'ok');
+  await writeFile(
+    file,
+    JSON.stringify({
+      version: 1,
+      offsets: { [key]: -1, [`${key}-bad`]: 1.5, [okKey]: 5 },
+    }),
+  );
+  assert.equal(getLogOffset(configFile, 'http://127.0.0.1:7420', '42'), undefined);
+  assert.equal(getLogOffset(configFile, 'http://127.0.0.1:7420', 'ok'), 5);
+});
+
+test('default config and offset paths follow XDG_CONFIG_HOME', () => {
+  const connection = resolveConnection(
+    { server: 'http://127.0.0.1:7420', token: 'test-token' },
+    { XDG_CONFIG_HOME: configDir },
+  );
+  assert.equal(connection.configFile, join(configDir, 'taskify', 'config.json'));
+  assert.equal(
+    logOffsetsFile(connection.configFile),
+    join(configDir, 'taskify', 'log-offsets.json'),
+  );
 });
 
 test('wait times out without failing', async () => {

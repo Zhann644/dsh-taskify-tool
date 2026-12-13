@@ -1,6 +1,6 @@
 {
   "name": "dsh-taskify-tool",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "DSH Host plugin exposing a single taskify tool for running and managing Taskify background tasks.",

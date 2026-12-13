@@ -18,6 +18,12 @@ import {
   UNIT_NAME_RE,
   TASK_ID_RE,
 } from './client.js';
+import {
+  clearLogOffset,
+  getLogOffset,
+  logOffsetsFile,
+  setLogOffset,
+} from './log-offsets.js';
 
 const ACTIONS = [
   'run',
@@ -152,13 +158,18 @@ const parameters = {
       minimum: 0,
       maximum: MAX_LOG_TAIL_BYTES,
       description:
-        'logs only: initial byte tail. Defaults to 32768. Ignored when offset is set, because offset reads to EOF.',
+        'logs only: initial byte tail. Defaults to 32768. Ignored when offset or new is set (offset reads to EOF; the first new read uses the current end as baseline).',
     },
     offset: {
       type: 'integer',
       minimum: 0,
       description:
-        'logs only: byte offset to read from. Returns everything from there to EOF; use the previous next_offset to poll for new output.',
+        'logs only: byte offset to read from. Returns everything from there to EOF; use the previous next_offset to poll for new output. Cannot be combined with new.',
+    },
+    new: {
+      type: 'boolean',
+      description:
+        'logs only: incremental mode using the same Taskify CLI offset file as "taskify logs --new". The first call records the current log end as a baseline and returns empty data; later calls return only bytes after the saved offset. The offset advances to the end of the full chunk even when max_chars truncates the returned text. Cannot be combined with offset; tail is ignored. ack clears the saved offset.',
     },
     max_chars: {
       type: 'integer',
@@ -544,14 +555,39 @@ async function listAction(args, context) {
 
 async function logsAction(args, context) {
   const id = validateTaskId(args);
-  const tail = args.tail ?? context.config.defaultLogTailBytes;
+  const useNew = args.new === true;
+  if (useNew && args.offset !== undefined) {
+    reject('new and offset cannot be used together');
+  }
+
   const maxChars = args.max_chars ?? context.config.maxLogChars;
   const stripAnsi = args.strip_ansi ?? true;
-  const chunk = await context.client.getLogs(id, {
-    tail,
-    offset: args.offset,
-    signal: context.signal,
-  });
+  let chunk;
+  let baseline = false;
+
+  if (useNew) {
+    const saved = getLogOffset(context.connection.configFile, context.connection.url, id);
+    if (saved === undefined) {
+      // First incremental read: record the current end without returning history.
+      chunk = await context.client.getLogs(id, { tail: 0, signal: context.signal });
+      setLogOffset(context.connection.configFile, context.connection.url, id, chunk.offset);
+      baseline = true;
+    } else {
+      chunk = await context.client.getLogs(id, {
+        offset: saved,
+        signal: context.signal,
+      });
+      // Advance to the end of the full chunk, matching the CLI's read. This is
+      // deliberately independent of max_chars: truncation is a display concern.
+      setLogOffset(context.connection.configFile, context.connection.url, id, chunk.offset);
+    }
+  } else {
+    chunk = await context.client.getLogs(id, {
+      tail: args.tail ?? context.config.defaultLogTailBytes,
+      offset: args.offset,
+      signal: context.signal,
+    });
+  }
 
   let text = chunk.data.toString('utf8');
   if (stripAnsi) text = text.replace(ANSI_RE, '');
@@ -565,11 +601,10 @@ async function logsAction(args, context) {
     text = chars.slice(-maxChars).join('');
   }
 
-  return {
+  const result = {
     ok: true,
     action: 'logs',
     task_id: id,
-    text,
     bytes: chunk.data.length,
     offset: chunk.offset,
     size: chunk.size,
@@ -579,6 +614,16 @@ async function logsAction(args, context) {
     truncated,
     omitted_chars: omittedChars,
   };
+
+  if (useNew) {
+    return {
+      ...result,
+      new: true,
+      baseline,
+      data: text,
+    };
+  }
+  return { ...result, text };
 }
 
 function sleep(ms, signal) {
@@ -734,7 +779,8 @@ export function createTaskifyTool(config = {}) {
       'Actions: run, list, status, logs, wait, ack, stop, kill, units_list, units_get, units_run, update, info. ' +
       'Returns one JSON object. Failures throw "taskify <action> failed/rejected: ...". ' +
       'run needs command, argv, or unit; task actions need task_id. Output defaults to the daemon cwd, so pass cwd explicitly. ' +
-      'No terminal attach/input: inspect output with logs. Tokens are never arguments; they come from TASKIFY_TOKEN, the Taskify CLI config, or plugin config.',
+      'No terminal attach/input: inspect output with logs. logs new:true reuses the Taskify CLI incremental offset file. ' +
+      'Tokens are never arguments; they come from TASKIFY_TOKEN, the Taskify CLI config, or plugin config.',
     parameters,
     output,
     presentCall,
@@ -747,6 +793,9 @@ export function createTaskifyTool(config = {}) {
         if (!ACTIONS.includes(args.action)) {
           reject(`action must be one of: ${ACTIONS.join(', ')}`);
         }
+        if (args.action === 'logs' && args.new === true && args.offset !== undefined) {
+          reject('new and offset cannot be used together');
+        }
 
         const connection = resolveConnection(normalized, process.env);
         const client = new TaskifyClient({
@@ -758,6 +807,7 @@ export function createTaskifyTool(config = {}) {
           client,
           config: normalized,
           signal: exec?.signal,
+          connection,
         };
 
         switch (args.action) {
@@ -782,6 +832,11 @@ export function createTaskifyTool(config = {}) {
           case 'ack': {
             const id = validateTaskId(args);
             const response = await client.ackTask(id, { signal: context.signal });
+            try {
+              clearLogOffset(connection.configFile, connection.url, id);
+            } catch {
+              // Match the CLI: offset cleanup failure must not fail the ack.
+            }
             return { ok: true, action: 'ack', id: response?.id ?? id };
           }
 
@@ -822,6 +877,7 @@ export function createTaskifyTool(config = {}) {
               action: 'info',
               server: connection.url,
               config_file: connection.configFile,
+              log_offsets_file: logOffsetsFile(connection.configFile),
               server_source: connection.serverSource,
               token_source: connection.tokenSource,
               info,

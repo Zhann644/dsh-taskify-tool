@@ -10,12 +10,14 @@ the same machine usually needs no plugin configuration at all.
 - One flat tool: `taskify`
 - Actions: `run`, `list`, `status`, `logs`, `wait`, `ack`, `stop`, `kill`,
   `units_list`, `units_get`, `units_run`, `update`, `info`
+- Incremental log reads (`logs` with `new: true`) share the CLI's
+  `taskify logs --new` offset file
 - Stable JSON results, coded errors, no interactive prompts
 - No terminal attach/input: an agent reads output with `logs`
 - Tokens are read from the environment or the Taskify CLI config; they are never
   tool arguments and never appear in results
 
-Tested with Taskify `0.1.0` and DSH `0.2.2-rc.5`.
+Tested with Taskify `0.1.0` (including `logs --new`) and DSH `0.2.2-rc.5`.
 
 ## Requirements
 
@@ -88,6 +90,22 @@ Precedence:
 
 The local `token` file fallback lets the tool work on the daemon host before
 `taskify token --save` has been run. It is never used for a non-loopback URL.
+
+### Incremental log offsets
+
+`logs` with `new: true` uses the **same offset file as the Taskify CLI**, not a
+private file:
+
+- default: `~/.config/taskify/log-offsets.json` (respects `XDG_CONFIG_HOME`);
+- next to the resolved Taskify client config when `configFile` / `TASKIFY_CONFIG`
+  changes it;
+- mode `0600` (parent directory `0700`);
+- key: `encodeURIComponent(serverUrlWithoutTrailingSlash) + "#" + taskId`.
+
+This means `taskify logs <id> --new` and the agent tool advance the same cursor
+for the same server and task. Delete the file to reset all baselines. `ack`
+clears the offset for the acknowledged task, matching the CLI. The file contains
+only server URLs, task ids, and byte offsets; no token is stored in it.
 
 ### Plugin config (optional)
 
@@ -190,15 +208,19 @@ Result: `{ ok, action, task }`.
 
 ### `logs`
 
-Read a bounded portion of the task log.
+Read a bounded portion of the task log, or only output produced since the
+previous incremental read.
 
 | Parameter | Notes |
 | --- | --- |
 | `task_id` | Required. |
-| `tail` | Initial byte tail, default `32768`, max 1 MiB. |
-| `offset` | Read from this byte offset to EOF. Use the previous `next_offset` to poll for new output. |
-| `max_chars` | Keep at most this many characters, default `16000`. Keeps the most recent text. |
-| `strip_ansi` | Default `true`; strips PTY escape sequences. |
+| `tail` | Initial byte tail, default `32768`, max 1 MiB. Ignored when `offset` or `new` is set. |
+| `offset` | Read from this byte offset to EOF. Use the previous `next_offset` to poll for new output. Cannot be combined with `new`. |
+| `new` | `true` enables incremental mode using the shared CLI offset file. The first call records a baseline and returns empty `data`; later calls return only new bytes. |
+| `max_chars` | Keep at most this many characters, default `16000`. Keeps the most recent text. Applies to both `text` and `data`. |
+| `strip_ansi` | Default `true`; strips PTY escape sequences. Applies to both modes. |
+
+Normal read:
 
 ```json
 { "action": "logs", "task_id": "42", "tail": 65536 }
@@ -223,6 +245,67 @@ Result:
 }
 ```
 
+Incremental read:
+
+```json
+{ "action": "logs", "task_id": "42", "new": true }
+```
+
+First call (baseline; no history is returned):
+
+```json
+{
+  "ok": true,
+  "action": "logs",
+  "task_id": "42",
+  "new": true,
+  "baseline": true,
+  "data": "",
+  "bytes": 0,
+  "offset": 8192,
+  "size": 8192,
+  "next_offset": 8192,
+  "has_older": true,
+  "has_newer": false,
+  "truncated": false,
+  "omitted_chars": 0
+}
+```
+
+Later calls use the saved offset and return only new bytes:
+
+```json
+{
+  "ok": true,
+  "action": "logs",
+  "task_id": "42",
+  "new": true,
+  "baseline": false,
+  "data": "new output\n",
+  "bytes": 11,
+  "offset": 8203,
+  "size": 8203,
+  "next_offset": 8203,
+  "has_older": true,
+  "has_newer": false,
+  "truncated": false,
+  "omitted_chars": 0
+}
+```
+
+- New mode returns `data` instead of `text` to avoid duplicating content. Normal
+  mode keeps the existing `text` field.
+- First new read only records the current end; `tail` is ignored.
+- If there is no new output, `data` is `""`, `baseline` is `false`, and
+  `next_offset` stays at the same end.
+- The saved offset advances to the end of the **full chunk read from the
+  daemon**, even when `max_chars` truncates the returned `data`. Truncation can
+  therefore skip text in the middle; use a normal `offset` read for the complete
+  historical range.
+- `ack` succeeds and then clears the task's saved offset. `rm` is not exposed by
+  this tool.
+- `new` and `offset` are mutually exclusive and return a validation error.
+
 `truncated`/`omitted_chars` describe character bounding, not byte truncation.
 `has_older` means earlier bytes exist before this chunk; `has_newer` means the
 chunk did not reach EOF.
@@ -243,7 +326,8 @@ non-zero exit.
 ### `ack`
 
 Acknowledge a finished task. Taskify deletes the result and logs. Do this after
-reading what you need.
+reading what you need. On success, the task's incremental log offset is cleared
+as well, matching `taskify ack`.
 
 ```json
 { "action": "ack", "task_id": "42" }
@@ -321,9 +405,10 @@ Connection and daemon diagnostics. This is the safest first call after install.
 { "action": "info" }
 ```
 
-Result includes `server`, `config_file`, `server_source`, `token_source`, and the
-daemon's `/v1/info` payload. **The token itself is never returned.** `token_source`
-only says where it came from (for example `env:TASKIFY_TOKEN`).
+Result includes `server`, `config_file`, `log_offsets_file`, `server_source`,
+`token_source`, and the daemon's `/v1/info` payload. **The token itself is never
+returned.** `token_source` only says where it came from (for example
+`env:TASKIFY_TOKEN`).
 
 ## Using it from an agent
 
@@ -341,7 +426,11 @@ sequence:
 Polling guidance:
 
 - `wait` is bounded; call it again or use `status` for long tasks.
-- For incremental log output, pass the previous `next_offset` back as `offset`.
+- For incremental output, use `logs` with `new: true`. The first call records a
+  baseline and returns empty `data`; later calls return only new bytes. This
+  shares progress with `taskify logs <id> --new`.
+- Alternatively, pass the previous `next_offset` back as `offset` for stateless
+  polling.
 - Keep `max_chars`/`tail` small unless the failure clearly needs more context.
 
 ## Output contract
@@ -349,7 +438,8 @@ Polling guidance:
 - Every success is a JSON object with `ok: true` and an `action`.
 - Task-returning actions put the Taskify task under `task`.
 - `list` returns `tasks`, `total`, and `truncated`.
-- `logs` returns `text` plus byte and character bounds.
+- `logs` returns `text` plus byte and character bounds; with `new: true` it
+  returns incremental `data` plus `baseline`/`new` flags.
 - Errors are thrown with a stable prefix:
   `taskify <action> failed: [code] <message>` or
   `taskify <action> rejected: <validation message>`.
@@ -364,7 +454,13 @@ Polling guidance:
 - **Commands run on the daemon host**, with the daemon user's permissions and
   filesystem. `cwd` and unit paths refer to that host, not the DSH host.
 - **`logs` is bounded** by bytes and characters. Very large output is truncated,
-  and the oldest part is omitted first.
+  and the oldest part is omitted first. In `new` mode the saved offset still
+  advances to the end of the full chunk, so a later incremental call does not
+  replay text omitted by `max_chars`.
+- **Incremental offsets are shared with the CLI** by server URL and task id.
+  Deleting `log-offsets.json` resets all baselines. The tool and CLI must run as
+  the same OS user and see the same `XDG_CONFIG_HOME` (or resolved config
+  directory).
 - **No shell sandbox.** `command` intentionally supports shell expressions such
   as `&&`; only use it with commands you would run yourself.
 - **Ack is destructive.** It deletes the task record and logs.
@@ -386,7 +482,7 @@ npm run check  # syntax-check all JavaScript
 
 The tests start a small Taskify-compatible HTTP server on `127.0.0.1:0`, install
 the plugin into a fake `ctx`, and exercise every action plus connection
-precedence and error paths.
+precedence, incremental offsets, and error paths.
 
 Layout:
 
@@ -395,6 +491,7 @@ index.js              DSH Host entry: registers the taskify tool
 src/tool.js           Action schema, validation, formatting, tool definition
 src/client.js         Taskify HTTP client and typed errors
 src/config.js         Server/token resolution (CLI config, env, local token file)
+src/log-offsets.js    Shared CLI log-offsets.json reader/writer
 test/mock-server.js   Minimal Taskify-compatible daemon
 test/tool.test.js     Integration tests
 cordis.patch.yml      DSH bundle patch

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Taskify agent 工具",
-    "description": "让 agent 运行和管理 Taskify 后台任务：run、list、status、logs、wait、ack、stop/kill、units 和进度上报。"
+    "description": "让 agent 运行和管理 Taskify 后台任务：run、list、status、logs（含增量读取）、wait、ack、stop/kill、units 和进度上报。"
   }
 }
